@@ -187,3 +187,44 @@ def test_upstash_atomic_gate_acquires_nx_px_and_backs_off() -> None:
     gate(1.0)
     assert calls["n"] == 2
     assert len(sleeps) == 1
+
+
+def test_upstash_atomic_gate_fails_closed_without_upstream_or_charge() -> None:
+    def boom(req, timeout=4.0):
+        raise TimeoutError("upstash down")
+
+    gate = actor_main.make_upstash_atomic_gate(
+        "https://example.upstash.io",
+        "dummy_tok",
+        urlopen_fn=boom,
+        sleep_fn=lambda _: None,
+    )
+    cnpj_client.reset_state()
+    cnpj_client.set_distributed_throttle_hook(gate)
+
+    charged = []
+    upstream_called = []
+
+    async def fake_charge(name: str, count: int) -> None:
+        charged.append((name, count))
+
+    def fake_fetch(c: str):
+        # Invoke the real throttle hook path via cnpj_client._throttle
+        cnpj_client._throttle(1.0, lambda _: None)
+        upstream_called.append(c)
+        return _sample_raw()
+
+    out = asyncio.run(
+        actor_main.run_actor(
+            ["00.000.000/0001-91"],
+            charge_fn=fake_charge,
+            fetch_primary=fake_fetch,
+            fetch_fallback=fake_fetch,
+            sleep_fn=lambda _: None,
+        )
+    )
+    cnpj_client.reset_state()
+    assert out[0]["found"] is False
+    assert "fail-closed" in out[0]["error"]
+    assert upstream_called == []
+    assert charged == []

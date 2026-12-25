@@ -35,6 +35,10 @@ GLOBAL_RL_RECORD_KEY = "last_upstream_ts"
 UPSTASH_LOCK_KEY = "qyxel:cnpj:rl_lock"
 
 
+class DistributedLockUnavailableError(RuntimeError):
+    """Raised when the global Upstash Redis mutex cannot be acquired (fail-closed)."""
+
+
 def make_upstash_atomic_gate(
     rest_url: str,
     rest_token: str,
@@ -43,12 +47,13 @@ def make_upstash_atomic_gate(
     urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Callable[[float], None]:
-    """Build a true atomic cross-container rate-limit gate using Upstash Redis REST NX+PX."""
+    """Build a strict fail-closed atomic mutex using Upstash Redis REST NX+PX."""
     base = rest_url.rstrip("/")
 
     def _gate(min_interval: float) -> None:
         ttl_ms = int(max(GLOBAL_MIN_INTERVAL_SECONDS, float(min_interval)) * 1000)
         payload = json.dumps(["SET", key, "1", "NX", "PX", str(ttl_ms)]).encode("utf-8")
+        last_err = "lock_busy"
         for _ in range(max_attempts):
             req = urllib.request.Request(
                 base,
@@ -64,9 +69,11 @@ def make_upstash_atomic_gate(
                     body = json.loads(resp.read().decode("utf-8"))
                     if body.get("result") == "OK":
                         return
-            except Exception:
-                return
+                    last_err = "lock_busy"
+            except Exception as exc:
+                raise DistributedLockUnavailableError(f"global_rate_limit_unavailable:{type(exc).__name__}") from exc
             sleep_fn(max(0.25, ttl_ms / 2000.0))
+        raise DistributedLockUnavailableError(f"global_rate_limit_unavailable:{last_err}")
 
     return _gate
 
@@ -151,7 +158,16 @@ async def run_actor(
             sleep_fn(delay)
         upstream_calls += 1
 
-        raw = fetch_primary(clean) or fetch_fallback(clean)
+        try:
+            raw = fetch_primary(clean) or fetch_fallback(clean)
+        except DistributedLockUnavailableError:
+            results.append({
+                "cnpj": format_cnpj(clean),
+                "valid_check_digits": True,
+                "found": False,
+                "error": "Global rate-limit lock unavailable (fail-closed). Upstream API not called; not charged.",
+            })
+            continue
         if not raw:
             results.append({
                 "cnpj": format_cnpj(clean),
