@@ -1,16 +1,20 @@
 """Standalone LGPD-safe Apify Actor for on-demand Brazilian CNPJ (PJ-only) lookup.
 
-v1.1 additions:
-- Cross-container distributed rate-limit gate via Apify named Key-Value Store
-  (`qyxel-cnpj-global-rl`), preventing simultaneous runs from flooding BrasilAPI.
+v1.2 additions:
+- True atomic cross-container mutex via Upstash Redis REST (`SET key token NX PX ms`)
+  when `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are provided in env.
+- Clean fallback to Apify named Key-Value Store best-effort gate when Upstash env vars
+  are absent.
 - Preserves zero simulated data, zero Serper, PJ-only LGPD filtering, max 25 CNPJs/run,
   and PAY_PER_EVENT charging strictly on valid HTTP 200 lookups.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
+import urllib.request
 from typing import Any, Callable
 
 from cnpj_client import (
@@ -28,6 +32,43 @@ MAX_CNPJS_PER_RUN = 25
 MIN_DELAY_SECONDS = GLOBAL_MIN_INTERVAL_SECONDS
 GLOBAL_RL_STORE_NAME = "qyxel-cnpj-global-rl"
 GLOBAL_RL_RECORD_KEY = "last_upstream_ts"
+UPSTASH_LOCK_KEY = "qyxel:cnpj:rl_lock"
+
+
+def make_upstash_atomic_gate(
+    rest_url: str,
+    rest_token: str,
+    key: str = UPSTASH_LOCK_KEY,
+    max_attempts: int = 8,
+    urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Callable[[float], None]:
+    """Build a true atomic cross-container rate-limit gate using Upstash Redis REST NX+PX."""
+    base = rest_url.rstrip("/")
+
+    def _gate(min_interval: float) -> None:
+        ttl_ms = int(max(GLOBAL_MIN_INTERVAL_SECONDS, float(min_interval)) * 1000)
+        payload = json.dumps(["SET", key, "1", "NX", "PX", str(ttl_ms)]).encode("utf-8")
+        for _ in range(max_attempts):
+            req = urllib.request.Request(
+                base,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {rest_token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urlopen_fn(req, timeout=4.0) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                    if body.get("result") == "OK":
+                        return
+            except Exception:
+                return
+            sleep_fn(max(0.25, ttl_ms / 2000.0))
+
+    return _gate
 
 
 def make_kv_distributed_gate(
@@ -136,22 +177,28 @@ async def main() -> None:
         delay = inp.get("delaySeconds", MIN_DELAY_SECONDS)
         is_paying = os.environ.get("APIFY_USER_IS_PAYING", "false").lower() == "true"
 
-        # Best-effort cross-container throttle via Apify named Key-Value Store
-        try:
-            loop = asyncio.get_running_loop()
-            rl_store = await Actor.open_key_value_store(name=GLOBAL_RL_STORE_NAME)
+        upstash_url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip()
+        upstash_tok = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip()
 
-            def _get_ts() -> dict[str, Any] | None:
-                fut = asyncio.run_coroutine_threadsafe(rl_store.get_value(GLOBAL_RL_RECORD_KEY), loop)
-                return fut.result(timeout=3.0)
+        if upstash_url and upstash_tok:
+            set_distributed_throttle_hook(make_upstash_atomic_gate(upstash_url, upstash_tok))
+        else:
+            # Best-effort fallback via Apify named Key-Value Store
+            try:
+                loop = asyncio.get_running_loop()
+                rl_store = await Actor.open_key_value_store(name=GLOBAL_RL_STORE_NAME)
 
-            def _set_ts(val: dict[str, Any]) -> None:
-                fut = asyncio.run_coroutine_threadsafe(rl_store.set_value(GLOBAL_RL_RECORD_KEY, val), loop)
-                fut.result(timeout=3.0)
+                def _get_ts() -> dict[str, Any] | None:
+                    fut = asyncio.run_coroutine_threadsafe(rl_store.get_value(GLOBAL_RL_RECORD_KEY), loop)
+                    return fut.result(timeout=3.0)
 
-            set_distributed_throttle_hook(make_kv_distributed_gate(_get_ts, _set_ts))
-        except Exception:
-            set_distributed_throttle_hook(None)
+                def _set_ts(val: dict[str, Any]) -> None:
+                    fut = asyncio.run_coroutine_threadsafe(rl_store.set_value(GLOBAL_RL_RECORD_KEY, val), loop)
+                    fut.result(timeout=3.0)
+
+                set_distributed_throttle_hook(make_kv_distributed_gate(_get_ts, _set_ts))
+            except Exception:
+                set_distributed_throttle_hook(None)
 
         async def charge_event(event_name: str, count: int) -> None:
             if is_paying or hasattr(Actor, "charge"):

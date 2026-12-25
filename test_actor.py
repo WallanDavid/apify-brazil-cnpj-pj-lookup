@@ -165,3 +165,25 @@ def test_distributed_kv_gate_throttles_cross_container_calls() -> None:
     assert sleeps and abs(sleeps[0] - 0.7) < 0.01
     assert store["ts"] == 100.3
     cnpj_client.reset_state()
+
+
+def test_upstash_atomic_gate_acquires_nx_px_and_backs_off() -> None:
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def fake_urlopen(req, timeout=4.0):
+        calls["n"] += 1
+        body = json.loads(req.data.decode("utf-8"))
+        assert body[0] == "SET" and body[3] == "NX" and body[4] == "PX"
+        res = {"result": None if calls["n"] == 1 else "OK"}
+        return _FakeResp(200, json.dumps(res))
+
+    gate = actor_main.make_upstash_atomic_gate(
+        "https://example.upstash.io",
+        "dummy_tok",
+        urlopen_fn=fake_urlopen,
+        sleep_fn=sleeps.append,
+    )
+    gate(1.0)
+    assert calls["n"] == 2
+    assert len(sleeps) == 1
